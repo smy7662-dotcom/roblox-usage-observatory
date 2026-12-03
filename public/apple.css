@@ -127,3 +127,15 @@ footer{color:#86868b}
 .hl-card[data-game-id]{cursor:pointer}
 @media(max-width:1050px){.hl-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:760px){.hl-grid{grid-template-columns:1fr}}
+
+/* 플랫폼 차트 범례를 차트 바로 위로(2026-12-04) */
+.chart-legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:14px 0 0;font-size:12px;color:#1d1d1f}
+.chart-legend .lg{display:inline-flex;align-items:center;gap:6px}
+.chart-legend .lg i,.chart-legend .share-chip i{width:10px;height:3px;border-radius:2px}
+.chart-legend .muted{color:#86868b}
+.chart-legend .notice-right{margin-left:auto;color:#86868b;font-size:11px}
+.topbar>div:first-child{flex:1;min-width:0}
+.topbar h1{font-size:clamp(28px,3.2vw,44px)}
+
+/* 아래쪽 중복 범례 숨김(범례는 차트 위로 옮김) */
+.chart-panel .chart-foot .mini-legend{display:none}
