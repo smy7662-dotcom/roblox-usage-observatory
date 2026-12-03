@@ -121,3 +121,9 @@ footer{color:#86868b}
 /* 플랫폼 차트 조작 버튼을 차트 카드 안(차트 바로 위)으로 옮김(2026-12-04) */
 .toolbar.chart-toolbar{position:static;margin:14px 0 0;padding:0;background:none;backdrop-filter:none;-webkit-backdrop-filter:none;border:0}
 .toolbar.chart-toolbar .toolbar-sub{margin-top:10px;padding-top:10px}
+
+/* 하이라이트 카드: 4장 한 줄, 누르면 게임 차트 */
+.hl-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+.hl-card[data-game-id]{cursor:pointer}
+@media(max-width:1050px){.hl-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){.hl-grid{grid-template-columns:1fr}}

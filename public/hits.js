@@ -212,13 +212,17 @@ async function renderHitHighlights() {
   const box = $('#hitHighlights');
   if (!box) return;
   await loadHitsIndex();
-  const rising = (hits.index?.games || [])
-    .filter(g => (g.d7Avg || 0) >= 50000 && g.chg7d != null)
-    .sort((a, b) => b.chg7d - a.chg7d).slice(0, 3);
-  const topNow = (hits.index?.games || []).slice(0, 1)[0];
+  // 지금도 관측되는 게임만(마지막 관측이 최신 날짜에서 하루 안). 예전엔 9월에 끊긴 게임의 9월 상승률이 「이번 주 상승」에 떴음
+  const allG = hits.index?.games || [];
+  const newest = allG.reduce((m, g) => (g.last > m ? g.last : m), '');
+  const fresh = g => newest && Date.parse(`${newest}T00:00:00Z`) - Date.parse(`${g.last}T00:00:00Z`) <= 86400000;
+  const rising = allG
+    .filter(g => fresh(g) && (g.d7Avg || 0) >= 50000 && g.chg7d != null)
+    .sort((a, b) => b.chg7d - a.chg7d).filter(g => g.id !== allG.find(fresh)?.id).slice(0, 3);
+  const topNow = allG.find(fresh);
   const cards = [];
-  if (topNow) cards.push(`<article class="hl-card"><span>지금 1위</span><strong title="${esc(topNow.name)}">${esc(dispName(topNow.name))}</strong><small>하루 평균 ${fmt(topNow.d1Avg ?? topNow.lastAvg)} · 역대 최고 ${fmt(topNow.allPeak)} (${esc(topNow.allPeakDate || '')})</small></article>`);
-  for (const g of rising) cards.push(`<article class="hl-card"><span>이번 주 상승</span><strong title="${esc(g.name)}">${esc(dispName(g.name))}</strong><small class="up">${pctText(g.chg7d)} · 7일 평균 ${fmt(g.d7Avg)}</small></article>`);
+  if (topNow) cards.push(`<article class="hl-card" data-game-id="${topNow.id}"><span>지금 1위</span><strong title="${esc(topNow.name)}">${esc(dispName(topNow.name))}</strong><small>하루 평균 ${fmt(topNow.d1Avg ?? topNow.lastAvg)} · 역대 최고 ${fmt(topNow.allPeak)} (${esc(topNow.allPeakDate || '')})</small></article>`);
+  for (const g of rising) cards.push(`<article class="hl-card" data-game-id="${g.id}"><span>이번 주 상승</span><strong title="${esc(g.name)}">${esc(dispName(g.name))}</strong><small class="up">${pctText(g.chg7d)} · 7일 평균 ${fmt(g.d7Avg)}</small></article>`);
   box.innerHTML = cards.join('') || '<article class="hl-card"><span>—</span><strong>집계 준비 중</strong><small>게임별 일단위 집계가 만들어지면 표시됩니다.</small></article>';
 }
 window.renderHitHighlights = renderHitHighlights;
@@ -230,3 +234,14 @@ $('#hitRange')?.addEventListener('click', e => { const b = e.target.closest('but
 $('#hitDetailClose')?.addEventListener('click', () => { hits.pick = null; hits.detail = null; $('#hitDetail').classList.add('hidden'); $$('#hitTable tr').forEach(tr => tr.classList.remove('active')); });
 window.addEventListener('resize', () => { if (state.route !== 'hits') return; renderShareHistory(); if (hits.detail) renderHitDetail(); });
 attachHover($('#hitChart'));
+
+// 개요 하이라이트 카드 클릭 → 게임 탭의 그 게임 CCU 차트(2026-12-04). 실측 행이 없으면 히트 랭킹 상세로
+$('#hitHighlights')?.addEventListener('click', e => {
+  const c = e.target.closest('[data-game-id]');
+  if (!c) return;
+  const id = c.dataset.gameId;
+  routeTo('games');
+  $('#gameDetail').classList.add('hidden');
+  showGame(id);
+  if ($('#gameDetail').classList.contains('hidden')) { routeTo('hits'); openHit(id); }
+});
