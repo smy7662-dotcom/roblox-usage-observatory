@@ -105,15 +105,22 @@ function renderHitDetail() {
   const srcs = new Set((d.days || []).map(r => r[4]));
   $('#hitSourceNote').textContent = `출처: ${[...srcs].map(s => ({ live: '우리 수집(1시간 간격)', wayback: '웨이백 사본(하루 몇 회)', legacy: '옛 일별 아카이브' }[s] || s)).join(' · ')} — 관측 횟수가 적은 날은 피크를 놓쳤을 수 있음`;
   const canvas = $('#hitChart');
-  drawChart(canvas, hitSeries(d), { emptyEl: $('#hitEmpty'), colors: ['#f08a4b', '#4c91ff'], step: 86400000 * 2, period: 'daily' });
+  drawChart(canvas, hitSeries(d), { emptyEl: $('#hitEmpty'), colors: ['#b64400', '#0071e3'], step: 86400000 * 2, period: 'daily' });
 }
 
 // ── 히트의 역사 ───────────────────────────────────────────────────────────────
 // 게임 하나가 플랫폼을 얼마나 끌었는지는 절대 CCU 보다 비중이 잘 보여준다.
 // (플랫폼 자체가 1년 새 몇 배로 커져서, 같은 200만이라도 2024년과 2026년의 의미가 다름)
-const SHARE_COLORS = ['#f08a4b', '#4c91ff', '#25c98b', '#b58aff', '#e9ad45', '#f05e7e',
-  '#4dd0e1', '#9ccc65', '#ff8a65', '#7986cb', '#ef5da8', '#00b894'];
-const shareState = { data: null, range: 0, grain: 'weekly', loading: false };
+const SHARE_COLORS = ['#0071e3', '#1d1d1f', '#b64400', '#163e64', '#9cc2f0', '#86868b',
+  '#e8a27c', '#4a90d9', '#c7c7cc', '#5c5c61', '#7a3200', '#2f6fb0'];
+const shareState = { data: null, range: 0, grain: 'weekly', loading: false, pick: null };
+
+// 기본 선택 = 상위 10개 합 + 마지막 날 점유율 상위 3개 게임 (선이 13개면 서로 묻힘)
+function defaultSharePick(d) {
+  const last = g => { for (let i = g.values.length - 1; i >= 0; i--) if (g.values[i] != null) return i === d.dates.length - 1 ? g.values[i] : -1; return -1; };
+  const top3 = d.games.map((g, i) => [i, last(g)]).sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => `g${x[0]}`);
+  return new Set(['top10', ...top3]);
+}
 
 async function loadShare() {
   if (shareState.data || shareState.loading) return shareState.data;
@@ -154,15 +161,21 @@ async function renderShareHistory() {
       points: [...acc].sort().map(([k, [sum, n]]) => ({ date: k, value: sum / n, days: n, step: 86400000 * 7 })),
     };
   };
-  const series = [mk('상위 10개 합', d.top10Share), ...d.games.map(g => mk(dispName(g.name), g.values))];
-  const colors = ['#8892a4', ...d.games.map((_, i) => SHARE_COLORS[i % SHARE_COLORS.length])];
+  if (!shareState.pick) shareState.pick = defaultSharePick(d);
+  const all = [{ key: 'top10', label: '상위 10개 합', vals: d.top10Share, color: '#86868b' },
+    ...d.games.map((g, i) => ({ key: `g${i}`, label: dispName(g.name), vals: g.values, color: SHARE_COLORS[i % SHARE_COLORS.length] }))];
+  const on = all.filter(x => shareState.pick.has(x.key));
+  const series = on.map(x => mk(x.label, x.vals));
+  const colors = on.map(x => x.color);
   const wk = shareState.grain === 'weekly';
   drawChart(canvas, series, {
     emptyEl: $('#shareEmpty'), colors, step: 86400000 * (wk ? 7 : 2), period: wk ? 'weekly' : 'daily',
     fmtY: v => `${v.toFixed(0)}%`, fmtV: v => `${v.toFixed(1)}%`,
   });
-  $('#shareLegend').innerHTML = series
-    .map((x, i) => `<span class="lg"><i style="background:${colors[i]}"></i>${esc(x.label)}</span>`).join('');
+  $('#shareLegend').innerHTML = all.map(x => {
+    const sel = shareState.pick.has(x.key);
+    return `<button type="button" class="share-chip${sel ? ' on' : ''}" data-share-key="${x.key}"><i style="background:${sel ? x.color : '#c7c7cc'}"></i>${esc(x.label)}</button>`;
+  }).join('') + '<button type="button" class="share-chip reset" data-share-key="__reset">현재 top 3로</button>';
   $('#shareSub').textContent = `${wk ? '주 평균' : '하루'} 기준 점유율 · 플랫폼 하루 평균 대비 · ${d.dates[keep[0]]} ~ ${d.dates[keep.at(-1)]} (UTC)`;
   $('#shareNote').textContent = `${d.policy} 선을 그린 기준: ${d.pickRule}.`;
 }
@@ -179,6 +192,15 @@ $('#shareRange')?.addEventListener('click', e => {
   if (!b) return;
   shareState.range = Number(b.dataset.shareRange);
   $$('#shareRange button').forEach(x => x.classList.toggle('active', x === b));
+  renderShareHistory();
+});
+$('#shareLegend')?.addEventListener('click', e => {
+  const b = e.target.closest('button[data-share-key]');
+  if (!b || !shareState.data) return;
+  const k = b.dataset.shareKey;
+  if (k === '__reset') shareState.pick = defaultSharePick(shareState.data);
+  else if (shareState.pick.has(k)) shareState.pick.delete(k);
+  else shareState.pick.add(k);
   renderShareHistory();
 });
 attachHover($('#shareChart'));
