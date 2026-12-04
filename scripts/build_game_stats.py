@@ -232,6 +232,61 @@ def stale_reason(data_dir, out_dir):
     return None
 
 
+def build_supply(root, data_dir, acc, out_dir, since="2026-09-01"):
+    """신작 비중·업데이트 빈도 일별 시계열 → games/supply_daily.json (2026-12-04 추가).
+
+    순위: 그날 하루 평균 CCU(우리 관측, playing) 상위 N. 로블록스 주주서한 차트(최근 28일 이용시간 순위)와 기준이 달라 수준 비교는 못 하고 방향만 본다.
+    신작: created 가 그날 기준 90일(30일) 안. created 를 모르는 게임은 분모에서 빼고 coverage 로 밝힌다.
+    업데이트: 원시 보관(archive/live_games/*.csv.gz)의 updated 값이 그날까지 7일 안에 찍힌 서로 다른 시각 수.
+      updated 는 배포 말고 이름·설정 변경에도 바뀐다(Adopt Me! 는 매 정시 갱신) → 횟수 대신 「7일 중 업데이트가 있었던 날 수」(0~7)로 센다.
+    """
+    import csv, gzip, glob, statistics
+    created = read_json(os.path.join(data_dir, "game_created.json"), {}).get("created", {})
+    upd = defaultdict(set)
+    for path in sorted(glob.glob(os.path.join(root, "archive", "live_games", "*.csv.gz"))):
+        if os.path.basename(path)[:7] < since[:7]:
+            continue
+        try:
+            with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    if row.get("observed_at") == "observed_at":   # 이어 붙인 gzip 멤버의 머리 줄
+                        continue
+                    u = (row.get("updated") or "")[:19]
+                    if u:
+                        upd[row["universe_id"]].add(u)
+        except (OSError, EOFError) as err:
+            print(f"공급 지표: {path} 읽기 실패 {err}")
+    dates = sorted({d for days in acc.values() for d in days if d >= since})
+    out = []
+    for d in dates:
+        dd = dt.date.fromisoformat(d)
+        ranked = sorted(((days[d]["avg"], uid) for uid, days in acc.items()
+                         if d in days and days[d]["avg"] is not None), reverse=True)
+        row = {"date": d}
+        for n in (100, 200, 1000):
+            top = ranked[:n]
+            known = [(v, u) for v, u in top if u in created]
+            age = {u: (dd - dt.date.fromisoformat(created[u])).days for v, u in known}
+            tot = sum(v for v, u in known) or 1
+            row[f"top{n}"] = {
+                "n": len(top), "known": len(known),
+                "new90": round(sum(1 for v, u in known if 0 <= age[u] <= 90) / len(known) * 100, 1) if known else None,
+                "new30": round(sum(1 for v, u in known if 0 <= age[u] <= 30) / len(known) * 100, 1) if known else None,
+                "new90Ccu": round(sum(v for v, u in known if 0 <= age[u] <= 90) / tot * 100, 1) if known else None,
+            }
+        lo = (dd - dt.timedelta(days=6)).isoformat()
+        top100 = [u for v, u in ranked[:100]]
+        cnt = [len({t[:10] for t in upd.get(u, ()) if lo <= t[:10] <= d}) for u in top100 if u in upd]  # 업데이트가 있었던 날 수(0~7)
+        row["upd7"] = {"games": len(cnt),
+                       "updatedShare": round(sum(1 for c in cnt if c) / len(cnt) * 100, 1) if cnt else None,
+                       "median": statistics.median(cnt) if cnt else None,
+                       "mean": round(sum(cnt) / len(cnt), 2) if cnt else None}
+        out.append(row)
+    write_json(os.path.join(out_dir, "supply_daily.json"), {
+        "policy": build_supply.__doc__.strip(), "createdKnown": len(created), "days": out})
+    return len(out)
+
+
 def main():
     args = [x for x in sys.argv[1:] if not x.startswith("--")]
     flags = {x for x in sys.argv[1:] if x.startswith("--")}
@@ -252,7 +307,7 @@ def main():
     n_prev = 0
     if os.path.isdir(out_dir):
         for fn in os.listdir(out_dir):
-            if fn in ("index.json", "share_history.json") or not fn.endswith(".json"):
+            if fn in ("index.json", "share_history.json", "supply_daily.json") or not fn.endswith(".json"):
                 continue
             uid = fn[:-5]
             prev = read_json(os.path.join(out_dir, fn), {})
@@ -320,8 +375,9 @@ def main():
         "games": index,
     })
     n_share = build_share_history(acc, plat, meta, out_dir)
+    n_supply = build_supply(root, data_dir, acc, out_dir)
     print(f"게임 통계: live {n_live} / wayback {n_way} / legacy {n_leg} / 기존 {n_prev} → "
-          f"파일 {written}개, 색인 {len(index)}개, 비중 곡선 {n_share}개")
+          f"파일 {written}개, 색인 {len(index)}개, 비중 곡선 {n_share}개, 공급 지표 {n_supply}일")
     return 0
 
 

@@ -601,7 +601,7 @@ def fetch_games(ids, observed_at, tier, status, delay=1.0, batch_size=50):
             rows.append({
                 "observedAt": observed_at, "universeId": str(g["id"]), "ccu": num(g.get("playing")),
                 "favorites": num(g.get("favoritedCount")), "visits": num(g.get("visits")),
-                "maxPlayers": g.get("maxPlayers"), "updated": g.get("updated"), "tier": tier,
+                "maxPlayers": g.get("maxPlayers"), "updated": g.get("updated"), "created": g.get("created"), "tier": tier,
                 "name": g.get("name"), "genre": g.get("genre"), "genre_l1": g.get("genre_l1"),
                 "genre_l2": g.get("genre_l2"), "creatorId": creator.get("id"),
                 "creatorName": creator.get("name"), "creatorType": creator.get("type"),
@@ -668,6 +668,19 @@ def collect_games(root, repo_root, data_dir, status, tier, now):
         games[uid] = meta[:3] + [mat, min_age]
     status["ageLookups"] = {"unknown": len(unknown), "checked": min(len(unknown), AGE_LOOKUPS_PER_RUN)}
     kept = save_history(history_path, history_rows, games, now)
+    # 게임 생성일(created)은 바뀌지 않으니 게임마다 한 번만 저장한다(신작 비중 계산용, 2026-12-04~)
+    cpath = os.path.join(data_dir, "game_created.json")
+    cmap = read_json(cpath, {}).get("created", {})
+    added = 0
+    for r in fetched:
+        c = (r.get("created") or "")[:10]
+        if c and cmap.get(r["universeId"]) != c:
+            cmap[r["universeId"]] = c
+            added += 1
+    if added or not os.path.exists(cpath):
+        write_json(cpath, {"policy": "Roblox 게임 API created(UTC 날짜). 게임마다 처음 관측될 때 저장.",
+                           "count": len(cmap), "created": dict(sorted(cmap.items()))})
+    status["created"] = {"known": len(cmap), "added": added}
     append_archive(root, fetched, now)
 
     status["games"] = {"tier": tier, "selected": len(selected), "returned": len(fetched),
