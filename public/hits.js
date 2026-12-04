@@ -42,6 +42,7 @@ function hitRows() {
 
 async function renderHits() {
   renderShareHistory();
+  renderSupply();
   await loadHitsIndex();
   const conf = HITS_TABS[hits.tab];
   $('#hitSub').textContent = conf.sub;
@@ -232,7 +233,7 @@ $('#hitSearch')?.addEventListener('input', () => renderHits());
 $('#hitTable')?.addEventListener('click', e => { const tr = e.target.closest('tr[data-hit-id]'); if (tr) openHit(tr.dataset.hitId); });
 $('#hitRange')?.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; hits.range = Number(b.dataset.hitRange); $$('#hitRange button').forEach(x => x.classList.toggle('active', x === b)); renderHitDetail(); });
 $('#hitDetailClose')?.addEventListener('click', () => { hits.pick = null; hits.detail = null; $('#hitDetail').classList.add('hidden'); $$('#hitTable tr').forEach(tr => tr.classList.remove('active')); });
-window.addEventListener('resize', () => { if (state.route !== 'hits') return; renderShareHistory(); if (hits.detail) renderHitDetail(); });
+window.addEventListener('resize', () => { if (state.route !== 'hits') return; renderShareHistory(); renderSupply(); if (hits.detail) renderHitDetail(); });
 attachHover($('#hitChart'));
 
 // 개요 하이라이트 카드 클릭 → 게임 탭의 그 게임 CCU 차트(2026-12-04). 실측 행이 없으면 히트 랭킹 상세로
@@ -245,3 +246,79 @@ $('#hitHighlights')?.addEventListener('click', e => {
   showGame(id);
   if ($('#gameDetail').classList.contains('hidden')) { routeTo('hits'); openHit(id); }
 });
+
+// 신작 비중: 그날 하루 평균 CCU 상위 N 중 created 가 90일 안인 게임 비중(games/supply_daily.json, 2026-12-04~)
+const supplyState = { data: null, loading: false, range: 0, metric: 'new90', pick: new Set(['100', '200', '1000']) };
+const SUPPLY_COLORS = { 100: '#1d1d1f', 200: '#0071e3', 500: '#9cc2f0', 1000: '#b64400' };
+async function renderSupply() {
+  const canvas = $('#supplyChart');
+  if (!canvas) return;
+  if (!supplyState.data && !supplyState.loading) {
+    supplyState.loading = true;
+    supplyState.data = await getJson('public/data/games/supply_daily.json', null);
+    supplyState.loading = false;
+  }
+  const d = supplyState.data;
+  if (!d || !d.days?.length) {
+    $('#supplyEmpty')?.classList.remove('hidden');
+    $('#supplyNote').textContent = '신작 비중 시계열이 아직 만들어지지 않았습니다(하루 한 번 계산).';
+    return;
+  }
+  const cut = supplyState.range ? Date.now() - supplyState.range * 86400000 : 0;
+  const days = d.days.filter(r => !cut || Date.parse(`${r.date}T00:00:00Z`) >= cut);
+  const weekOf = iso => {
+    const t = Date.parse(`${iso}T00:00:00Z`), wd = (new Date(t).getUTCDay() + 6) % 7;
+    return new Date(t - wd * 86400000).toISOString().slice(0, 10);
+  };
+  const tops = (d.tops || [100, 200, 500, 1000]).map(String);
+  const avail = {};
+  const mk = n => {
+    const acc = new Map();
+    for (const r of days) {
+      const v = r[`top${n}`]?.[supplyState.metric];
+      if (v == null) continue;
+      const k = weekOf(r.date), a = acc.get(k) || [0, 0];
+      a[0] += v; a[1] += 1; acc.set(k, a);
+    }
+    const pts = [...acc].sort().map(([k, [sum, c]]) => ({ date: k, value: sum / c, days: c, step: 86400000 * 7 }));
+    avail[n] = pts.length ? pts[0].date : null;
+    return { label: `상위 ${n}`, points: pts };
+  };
+  const built = tops.map(n => [n, mk(n)]);
+  const on = built.filter(([n]) => supplyState.pick.has(n));
+  drawChart(canvas, on.map(([, s]) => s), {
+    emptyEl: $('#supplyEmpty'), colors: on.map(([n]) => SUPPLY_COLORS[n] || '#86868b'),
+    step: 86400000 * 7, period: 'weekly', fmtY: v => `${v.toFixed(0)}%`, fmtV: v => `${v.toFixed(1)}%`,
+  });
+  $('#supplyLegend').innerHTML = built.map(([n]) => {
+    const sel = supplyState.pick.has(n);
+    const since = avail[n] ? ` <small style="color:#86868b;margin-left:4px">${avail[n].slice(0, 7)}~</small>` : ' <small style="color:#86868b;margin-left:4px">이 기간 자료 없음</small>';
+    return `<button type="button" class="share-chip${sel ? ' on' : ''}" data-supply-n="${n}"><i style="background:${sel ? SUPPLY_COLORS[n] : '#c7c7cc'}"></i>상위 ${n}${since}</button>`;
+  }).join('');
+  const last = d.days.at(-1);
+  const lastTxt = tops.map(n => last[`top${n}`] ? `상위 ${n} ${last[`top${n}`][supplyState.metric].toFixed(1)}%` : null).filter(Boolean).join(' · ');
+  $('#supplySub').textContent = `주 평균 · 출시 90일 안 게임의 ${supplyState.metric === 'new90' ? '개수' : 'CCU'} 비중 · 최근 ${last.date}: ${lastTxt}`;
+  $('#supplyNote').textContent = '순위 = 그날 하루 평균 CCU(공개 게임 API playing). 2026-09-17 전은 웨이백에 남은 탐색 보드 사본이라 관측 게임 수가 적어, 관측 게임이 N의 1.5배 미만인 날은 비움 → 상위 500·1000은 우리 수집이 넓어진 2026-10부터 매일 있음. created(게임 생성일)를 모르는 게임은 분모에서 뺌. 로블록스 주주서한(28일 이용시간 순위)과 기준이 달라 수준은 비교하지 않고 방향만 봄.';
+}
+$('#supplyMetric')?.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  supplyState.metric = b.dataset.supplyMetric;
+  $$('#supplyMetric button').forEach(x => x.classList.toggle('active', x === b));
+  renderSupply();
+});
+$('#supplyRange')?.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  supplyState.range = Number(b.dataset.supplyRange);
+  $$('#supplyRange button').forEach(x => x.classList.toggle('active', x === b));
+  renderSupply();
+});
+$('#supplyLegend')?.addEventListener('click', e => {
+  const b = e.target.closest('button[data-supply-n]');
+  if (!b) return;
+  const n = b.dataset.supplyN;
+  if (supplyState.pick.has(n)) supplyState.pick.delete(n); else supplyState.pick.add(n);
+  renderSupply();
+});
+attachHover($('#supplyChart'));

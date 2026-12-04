@@ -217,6 +217,8 @@ def stale_reason(data_dir, out_dir):
         age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(built.replace("Z", "+00:00")))
     except ValueError:
         return f"직전 빌드 시각을 못 읽음({built})"
+    if not os.path.exists(os.path.join(out_dir, "supply_daily.json")):
+        return "신작 비중 시계열이 없음"
     if age >= dt.timedelta(hours=MAX_BUILD_GAP_H):
         return f"마지막 빌드 후 {age.total_seconds() / 3600:.1f}시간 지남"
     plat = platform_by_day(data_dir)
@@ -232,58 +234,130 @@ def stale_reason(data_dir, out_dir):
     return None
 
 
-def build_supply(root, data_dir, acc, out_dir, since="2026-09-01"):
-    """신작 비중·업데이트 빈도 일별 시계열 → games/supply_daily.json (2026-12-04 추가).
+SUPPLY_TOPS = (100, 200, 500, 1000)
 
-    순위: 그날 하루 평균 CCU(우리 관측, playing) 상위 N. 로블록스 주주서한 차트(최근 28일 이용시간 순위)와 기준이 달라 수준 비교는 못 하고 방향만 본다.
-    신작: created 가 그날 기준 90일(30일) 안. created 를 모르는 게임은 분모에서 빼고 coverage 로 밝힌다.
-    업데이트: 원시 보관(archive/live_games/*.csv.gz)의 updated 값이 그날까지 7일 안에 찍힌 서로 다른 시각 수.
-      updated 는 배포 말고 이름·설정 변경에도 바뀐다(Adopt Me! 는 매 정시 갱신) → 횟수 대신 「7일 중 업데이트가 있었던 날 수」(0~7)로 센다.
+
+def fill_created(data_dir, uids, cap=6000):
+    """created 를 모르는 게임만 Roblox 게임 API 로 채운다(생성일은 바뀌지 않음).
+    삭제·비공개라 안 돌아오는 게임은 game_created_missing.json 에 적어 다시 묻지 않는다."""
+    import time, urllib.request
+    cpath = os.path.join(data_dir, "game_created.json")
+    mpath = os.path.join(data_dir, "game_created_missing.json")
+    cdoc = read_json(cpath, {})
+    created = cdoc.get("created", {})
+    missing = set(read_json(mpath, {}).get("ids", []))
+    todo = [u for u in uids if u not in created and u not in missing][:cap]
+    got = 0
+    for i in range(0, len(todo), 50):
+        batch = todo[i:i + 50]
+        data = None
+        for k in range(3):
+            try:
+                req = urllib.request.Request("https://games.roblox.com/v1/games?universeIds=" + ",".join(batch),
+                                             headers={"User-Agent": "roblox-usage-observatory"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = json.load(r).get("data", [])
+                break
+            except Exception as err:  # noqa: BLE001
+                print(f"created 보충 실패({k + 1}/3): {err}")
+                time.sleep(3 * (k + 1))
+        if data is None:
+            continue   # 이번엔 못 받음 — 다음 회차에 다시 묻는다
+        back = {str(x["id"]): (x.get("created") or "")[:10] for x in data}
+        for u in batch:
+            if back.get(u):
+                created[u] = back[u]
+                got += 1
+            else:
+                missing.add(u)
+        time.sleep(0.3)
+    if todo:
+        write_json(cpath, {"policy": cdoc.get("policy") or "Roblox 게임 API created(UTC 날짜). 게임마다 처음 관측될 때 저장.",
+                           "count": len(created), "created": dict(sorted(created.items()))})
+        write_json(mpath, {"policy": "게임 API 가 돌려주지 않은 게임(삭제·비공개). created 를 다시 묻지 않음.",
+                           "ids": sorted(missing)})
+    print(f"created 보충: 물음 {len(todo)} / 받음 {got} / 확보 {len(created)} / 못 받음 누계 {len(missing)}")
+    return created
+
+
+def build_supply(root, data_dir, acc, out_dir, since="2024-02-01"):
+    """신작 비중·업데이트 빈도 일별 시계열 → games/supply_daily.json (2026-12-04 추가, 같은 날 상위 N 확장).
+
+    순위: 그날 하루 평균 CCU(playing) 상위 N(100·200·500·1000). 우리 원시 보관(archive/live_games)이 있는 날은 그 값,
+      그 전(2024-02~2026-09 중순)은 웨이백 사본·옛 아카이브 값. 웨이백 구간은 탐색 보드에 오른 게임만 남아 있어
+      그날 관측된 게임 수(ranked)가 N 의 1.5배(원시 보관 구간은 N)보다 적으면 상위 N 은 비운다(null). 「우리가 관측한 게임 안에서의 순위」다.
+      로블록스 주주서한 차트(최근 28일 이용시간 순위)와 기준이 달라 수준 비교는 못 하고 방향만 본다.
+    신작: created 가 그날 기준 90일(30일) 안. created 를 모르는 게임은 분모에서 빼고, 상위 N 의 60% 미만만 알면 비운다.
+    업데이트: 원시 보관의 updated 값으로 「최근 7일 중 업데이트가 있었던 날 수」(0~7). updated 는 이름·설정 변경에도 바뀐다.
     """
     import csv, gzip, glob, statistics
-    created = read_json(os.path.join(data_dir, "game_created.json"), {}).get("created", {})
     upd = defaultdict(set)
+    live = defaultdict(lambda: defaultdict(list))   # date -> uid -> [playing]
     for path in sorted(glob.glob(os.path.join(root, "archive", "live_games", "*.csv.gz"))):
-        if os.path.basename(path)[:7] < since[:7]:
-            continue
         try:
             with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
                 for row in csv.DictReader(fh):
                     if row.get("observed_at") == "observed_at":   # 이어 붙인 gzip 멤버의 머리 줄
                         continue
+                    uid = row.get("universe_id")
+                    if not uid:
+                        continue
                     u = (row.get("updated") or "")[:19]
                     if u:
-                        upd[row["universe_id"]].add(u)
+                        upd[uid].add(u)
+                    if row.get("playing") not in (None, ""):
+                        live[row["observed_at"][:10]][uid].append(float(row["playing"]))
         except (OSError, EOFError) as err:
             print(f"공급 지표: {path} 읽기 실패 {err}")
-    dates = sorted({d for days in acc.values() for d in days if d >= since})
+    by_date = defaultdict(dict)   # date -> uid -> avg
+    src_of = {}
+    for uid, days in acc.items():
+        for d, v in days.items():
+            if d >= since and v["avg"] is not None:
+                by_date[d][uid] = v["avg"]
+    for d, games in live.items():   # 원시 보관이 있는 날은 그것만 쓴다(관측 범위가 가장 넓음)
+        by_date[d] = {u: sum(v) / len(v) for u, v in games.items()}
+        src_of[d] = "live"
+    dates = sorted(d for d in by_date if d >= since)
+    rankings = {}
+    need = set()
+    for d in dates:
+        ranked = sorted(((v, u) for u, v in by_date[d].items()), reverse=True)
+        rankings[d] = ranked
+        need.update(u for v, u in ranked[:max(SUPPLY_TOPS)])
+    created = fill_created(data_dir, sorted(need))
     out = []
     for d in dates:
         dd = dt.date.fromisoformat(d)
-        ranked = sorted(((days[d]["avg"], uid) for uid, days in acc.items()
-                         if d in days and days[d]["avg"] is not None), reverse=True)
-        row = {"date": d}
-        for n in (100, 200, 1000):
+        ranked = rankings[d]
+        row = {"date": d, "src": src_of.get(d, "wayback"), "ranked": len(ranked)}
+        for n in SUPPLY_TOPS:
             top = ranked[:n]
             known = [(v, u) for v, u in top if u in created]
+            # 웨이백 구간은 관측 게임 수가 N 의 1.5배는 돼야 「상위 N」이 「관측된 전부」와 달라진다
+            if len(ranked) < (n if d in live else n * 1.5) or len(known) < n * 0.6:
+                row[f"top{n}"] = None
+                continue
             age = {u: (dd - dt.date.fromisoformat(created[u])).days for v, u in known}
             tot = sum(v for v, u in known) or 1
             row[f"top{n}"] = {
-                "n": len(top), "known": len(known),
-                "new90": round(sum(1 for v, u in known if 0 <= age[u] <= 90) / len(known) * 100, 1) if known else None,
-                "new30": round(sum(1 for v, u in known if 0 <= age[u] <= 30) / len(known) * 100, 1) if known else None,
-                "new90Ccu": round(sum(v for v, u in known if 0 <= age[u] <= 90) / tot * 100, 1) if known else None,
+                "known": len(known),
+                "new90": round(sum(1 for v, u in known if 0 <= age[u] <= 90) / len(known) * 100, 1),
+                "new30": round(sum(1 for v, u in known if 0 <= age[u] <= 30) / len(known) * 100, 1),
+                "new90Ccu": round(sum(v for v, u in known if 0 <= age[u] <= 90) / tot * 100, 1),
             }
-        lo = (dd - dt.timedelta(days=6)).isoformat()
-        top100 = [u for v, u in ranked[:100]]
-        cnt = [len({t[:10] for t in upd.get(u, ()) if lo <= t[:10] <= d}) for u in top100 if u in upd]  # 업데이트가 있었던 날 수(0~7)
-        row["upd7"] = {"games": len(cnt),
-                       "updatedShare": round(sum(1 for c in cnt if c) / len(cnt) * 100, 1) if cnt else None,
-                       "median": statistics.median(cnt) if cnt else None,
-                       "mean": round(sum(cnt) / len(cnt), 2) if cnt else None}
+        if d in live:
+            lo = (dd - dt.timedelta(days=6)).isoformat()
+            top100 = [u for v, u in ranked[:100]]
+            cnt = [len({t[:10] for t in upd.get(u, ()) if lo <= t[:10] <= d}) for u in top100 if u in upd]  # 업데이트가 있었던 날 수(0~7)
+            if cnt:
+                row["upd7"] = {"games": len(cnt),
+                               "updatedShare": round(sum(1 for c in cnt if c) / len(cnt) * 100, 1),
+                               "median": statistics.median(cnt), "mean": round(sum(cnt) / len(cnt), 2)}
         out.append(row)
     write_json(os.path.join(out_dir, "supply_daily.json"), {
-        "policy": build_supply.__doc__.strip(), "createdKnown": len(created), "days": out})
+        "builtAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "policy": build_supply.__doc__.strip(), "tops": list(SUPPLY_TOPS), "createdKnown": len(created), "days": out})
     return len(out)
 
 
