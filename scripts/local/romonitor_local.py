@@ -14,6 +14,8 @@ Windows 작업 스케줄러(RobloxObservatoryKick, 15분마다) → kick.vbs →
 import io
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -26,6 +28,8 @@ DATA = os.path.join(ROOT, ".data-branch")
 STATE = os.path.join(ROOT, "logs", "romonitor_local.json")
 LOG = os.path.join(ROOT, "logs", "kick.log")
 REMOTE = "https://github.com/smy7662-dotcom/roblox-usage-observatory.git"
+FILE = "public/data/platform_romonitor.json"  # 이 스크립트가 읽고 쓰는 유일한 파일
+MAX_GIT_BYTES = 300 * 2 ** 20
 MIN_INTERVAL = timedelta(minutes=55)  # 한 시간에 한 번
 
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -47,10 +51,39 @@ def git(*args, check=True):
     return out
 
 
+def rm_tree(path):
+    def fix(func, p, _):  # git 은 묶음 파일을 읽기 전용으로 둠
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    shutil.rmtree(path, onerror=fix)
+
+
+def git_bytes():
+    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(os.path.join(DATA, ".git")) for f in fs)
+
+
+def tidy():
+    """하루 한 번 옛 판을 비운다. 옛 판은 전부 GitHub data 브랜치에 있다(2026-12-24: 매시간 25MB 씩 남아 9GB 가 됐음)."""
+    mark = os.path.join(DATA, ".git", "tidy_day")
+    today = datetime.now().strftime("%Y-%m-%d")
+    if os.path.exists(mark) and open(mark, encoding="utf-8").read() == today:
+        return
+    git("reflog", "expire", "--expire=now", "--all", check=False)
+    git("gc", "-q", "--prune=now", check=False)
+    with open(mark, "w", encoding="utf-8") as fh:
+        fh.write(today)
+    if git_bytes() > MAX_GIT_BYTES:  # 그래도 크면 다음 회차에 새로 받는다(이 폴더에는 하나뿐인 자료가 없다)
+        rm_tree(DATA)
+        log("받아 둔 저장소가 커서 비움 → 다음 회차에 새로 받음")
+
+
 def sync():
+    """쓰는 파일 하나(FILE)만 받는다. 나머지 큰 파일은 목록만 두고 내용은 받지 않는다."""
     if not os.path.isdir(os.path.join(DATA, ".git")):
-        subprocess.run(["git", "clone", "-q", "--depth", "5", "-b", "data", REMOTE, DATA], check=True, timeout=600)
-    git("fetch", "-q", "--depth", "5", "origin", "data")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", "-b", "data", REMOTE, DATA],
+                       check=True, timeout=600)
+        git("sparse-checkout", "set", "--no-cone", "/" + FILE)
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", "data")
     git("reset", "-q", "--hard", "origin/data")  # 이 폴더는 이 스크립트 전용이라 로컬 변경을 남기지 않는다
 
 
@@ -62,7 +95,7 @@ def run_once(now):
     if not git("status", "--porcelain").stdout.strip():
         log(f"변경 없음(마지막 칸 {info.get('lastPoint')})")
         return True
-    git("add", "public/data/platform_romonitor.json")
+    git("add", FILE)
     git("-c", "user.name=roblox-observatory-pc", "-c", "user.email=smy7662@gmail.com",
         "commit", "-q", "-m", f"RoMonitor 직접 수집 {(now + timedelta(hours=9)).strftime('%m-%d %H:%M')}")
     if git("push", "-q", "origin", "HEAD:data", check=False).returncode != 0:
@@ -92,6 +125,7 @@ def main():
         state["lastSuccess"] = collect.iso_z(now)
         with open(STATE, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
+        tidy()
         return 0
     except Exception as err:  # noqa: BLE001 — 차단(403)·네트워크 오류는 기록만, 우회하지 않음
         log(f"실패: {err}")
